@@ -17,29 +17,37 @@ def _normalize_ts(ts):
 class TradeGuardAndExitManager:
     def __init__(
         self,
-        target_profit_pct=0.45,      # +45% ROI
-        breakeven_trigger_pct=0.22,  # +22% ROI
-        max_loss_pct=0.15,           # -15% ROI
+        target_profit_pct=0.45,
+        breakeven_trigger_pct=0.22,
+        max_loss_pct=0.15,
         base_tsl_gap=1.25,
         cooldown_seconds=900,
+        state_file="trade_guard_state.json",
     ):
         self.target_profit_pct = target_profit_pct
         self.breakeven_trigger_pct = breakeven_trigger_pct
         self.max_loss_pct = max_loss_pct
         self.base_tsl_gap = base_tsl_gap
         self.cooldown_seconds = cooldown_seconds
-        # ... বিদ্যমান state ইনিশিয়ালাইজেশন এখানে থাকবে
+        self.state_file = state_file
+
+        self.state = {
+            "peak_price": None,
+            "breakeven_locked": False,
+            "last_trade_closed_at": 0.0,
+            "last_reason": None,
+        }
+        self._load_state()
 
     def _load_state(self):
-        if os.path.exists(STATE_FILE):
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        return {
-            "last_close_time": 0,
-            "last_closed_candle_ts": None,
-            "breakeven_locked": False,
-            "peak_price": None,
-        }
+        if self.state_file and os.path.exists(self.state_file):
+            try:
+                with open(self.state_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        self.state.update(loaded)
+            except Exception:
+                pass
 
     def _save_state(self):
         with open(STATE_FILE, "w", encoding="utf-8") as f:
