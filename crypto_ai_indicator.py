@@ -42,10 +42,32 @@ exchange_config = {
 }
 
 guard = TradeGuardAndExitManager(
-    target_profit=2.00,
-    breakeven_trigger=1.00,
+   target_profit_pct=0.45,
+    breakeven_trigger_pct=0.22,
+    max_loss_pct=0.15,
     base_tsl_gap=1.25,
+    cooldown_seconds=900,
 )
+# --- এখানে বসাবেন ---
+MAX_MARGIN_RATIO = 0.70
+MAX_CONTRACTS = 10
+LEVERAGE = 15
+
+def get_contracts_from_margin_ratio(
+    available_usdt: float,
+    mark_price: float,
+    contract_size: float,
+    leverage: int = LEVERAGE,
+    ratio: float = MAX_MARGIN_RATIO,
+    max_contracts: int = MAX_CONTRACTS,
+) -> int:
+    if available_usdt <= 0 or mark_price <= 0 or contract_size <= 0 or leverage <= 0:
+        return 0
+
+    usable_margin = available_usdt * ratio
+    notional_value = usable_margin * leverage
+    contracts = int(notional_value // (mark_price * contract_size))
+    return max(0, min(contracts, max_contracts))
 
 exchange = ccxt.gate(exchange_config)
 exchange.load_markets()
@@ -353,14 +375,56 @@ def process_symbol(symbol='SOL/USDT'):
         )
 
         if allowed:
-            print(f"✅ Executing Signal: {signal_side.upper()} with {confidence:.2f}% confidence (20x).", flush=True)
-            send_gate_mainnet_order(symbol=symbol, side=signal_side, contracts=1)
+            # ৫. ফিউচার্স অ্যাভেইলেবল USDT ব্যালেন্স বের করা
+            balance_info = exchange.fetch_balance()
+            available_usdt = float(
+                (balance_info.get('USDT') or {}).get('free')
+                or (balance_info.get('free') or {}).get('USDT')
+                or 0.0
+            )
+
+            # ৬. কারেন্ট/মার্ক প্রাইস ও মার্কেটের contract_size নেওয়া
+            ticker = exchange.fetch_ticker(symbol)
+            info_dict = ticker.get('info') or {}
+            mark_price = float(
+                info_dict.get('mark_price')
+                or info_dict.get('index_price')
+                or ticker.get('last')
+                or 0.0
+            )
+
+            market_info = exchange.market(symbol)
+            contract_size = float(market_info.get('contractSize') or 1.0)
+
+            # ৭. ৭০% মার্জিন ক্যাপ ও ১৫x লিভারেজ অনুযায়ী কন্ট্রাক্ট সংখ্যা হিসাব
+            contracts = get_contracts_from_margin_ratio(
+                available_usdt=available_usdt,
+                mark_price=mark_price,
+                contract_size=contract_size,
+                leverage=LEVERAGE,
+                ratio=MAX_MARGIN_RATIO,
+                max_contracts=MAX_CONTRACTS,
+            )
+
+            if contracts <= 0:
+                print(
+                    f"⚠️ Calculated 0 contracts (Available USDT: {available_usdt:.2f}, "
+                    f"Mark Price: {mark_price:.4f}, Contract Size: {contract_size}). Skipping order.",
+                    flush=True,
+                )
+                return
+
+            print(
+                f"✅ Executing Signal: {signal_side.upper()} | Contracts: {contracts} | "
+                f"Confidence: {confidence:.2f}% ({LEVERAGE}x, {MAX_MARGIN_RATIO * 100:.0f}% margin).",
+                flush=True,
+            )
+            send_gate_mainnet_order(symbol=symbol, side=signal_side, contracts=contracts)
         else:
             print("⚠️ Entry blocked by TradeGuard (Cooldown / Candle Lock / 1h Trend / Confidence).", flush=True)
 
     except Exception as e:
-        print(f"❌ Error in process_symbol: {e}", flush=True)   
-        
+        print(f"❌ Error in process_symbol: {e}", flush=True)
              # ==================== MAIN TRADING LOOP ====================
 
 
@@ -370,8 +434,6 @@ def run_trading_bot():
     symbol = 'SOL/USDT'
 
     set_isolated_leverage(symbol, leverage=15)  # লিভারেজ ১৫x নিশ্চিত করা
-
-   
 
     while True:
         try:
@@ -385,12 +447,17 @@ def run_trading_bot():
                 size = float(pos_item.get('size', 0))
                 mark_price = float(pos_item.get('mark_price', 0))
                 entry_price = float(pos_item.get('entry_price', mark_price))
+                # Gate.io / CCXT রেসপন্স অনুযায়ী 'margin' বা 'initial_margin' কি-নাম চেক করুন
+                used_margin = float(pos_item.get('margin') or pos_item.get('initial_margin') or 0.0)
                 position_side = 'buy' if size > 0 else 'sell'
 
-                # আপনার কোডে যদি 15m ATR ভেরিয়েবল থাকে তবে এখানে দিন, নইলে 0.0 থাকাই নিরাপদ
                 atr_15m = 0.0
 
-                print(f"📊 Active Position Live PnL: ${unrealised_pnl:.2f} USDT | Mark Price: ${mark_price}", flush=True)
+                roi_display = (unrealised_pnl / used_margin * 100) if used_margin > 0 else 0.0
+                print(
+                    f"📊 Active Position Live PnL: ${unrealised_pnl:.2f} USDT ({roi_display:+.2f}% ROI) | Mark Price: ${mark_price}",
+                    flush=True,
+                )
 
                 close_side = 'sell' if size > 0 else 'buy'
                 action, trigger_price = guard.evaluate_open_position(
@@ -398,6 +465,7 @@ def run_trading_bot():
                     entry_price=entry_price,
                     current_price=mark_price,
                     unrealised_pnl=unrealised_pnl,
+                    used_margin=used_margin,
                     atr_15m=atr_15m,
                 )
 
@@ -411,41 +479,12 @@ def run_trading_bot():
                     if success:
                         guard.on_trade_closed(reason=f"{action} @ {mark_price}")
                         send_telegram_alert(
-                            f"📌 *Position Closed ({action})!*\nSymbol: `{symbol}`\nPnL: `${unrealised_pnl:.2f}`",
+                            f"📌 *Position Closed ({action})!*\nSymbol: `{symbol}`\nPnL: `${unrealised_pnl:.2f}` (`{roi_display:+.2f}%`)",
                             TRADE_CHAT_ID,
                         )
                         active_tsl = None
                     time.sleep(5)
                     continue
-
-                # ব্রেক-ইভেন লক সক্রিয় হলে পুরনো টাইট TSL যাতে লসে না ফেলে সেদিকে খেয়াল রাখুন
-                if active_tsl is None:
-                    active_tsl = TrailingStopLossManager(
-                        entry_price=entry_price,
-                        position_type=position_side,
-                        initial_sl_distance=1.25,
-                        trailing_distance=1.25,
-                    )
-                    print(f"🛡️ Initialized TSL | Entry: {entry_price} | Initial SL: {active_tsl.current_sl}", flush=True)
-
-                new_sl, is_updated = active_tsl.update_trailing_stop(mark_price)
-                if is_updated:
-                    print(f"🔄 Trailing SL Updated: {new_sl:.2f} (Mark Price: {mark_price})", flush=True)
-
-                if active_tsl.check_sl_hit(mark_price):
-                    print(f"🚨 TSL Hit at ${mark_price} (SL: {active_tsl.current_sl})! Closing position...", flush=True)
-                    success = send_gate_mainnet_order(
-                        symbol=symbol,
-                        side=close_side,
-                        contracts=abs(int(size)),
-                    )
-                    if success:
-                        guard.on_trade_closed(reason=f"TSL_HIT @ {mark_price}")
-                        send_telegram_alert(
-                            f"🚨 *Trailing Stop-Loss Hit & Closed!*\nSymbol: `{symbol}`\nPnL: `${unrealised_pnl:.2f}`",
-                            TRADE_CHAT_ID,
-                        )
-                        active_tsl = None
 
                 time.sleep(5)
                 continue

@@ -15,11 +15,20 @@ def _normalize_ts(ts):
 
 
 class TradeGuardAndExitManager:
-    def __init__(self, target_profit=5.0, breakeven_trigger=1.50, base_tsl_gap=1.25):
-        self.target_profit = target_profit
-        self.breakeven_trigger = breakeven_trigger
+    def __init__(
+        self,
+        target_profit_pct=0.45,      # +45% ROI
+        breakeven_trigger_pct=0.22,  # +22% ROI
+        max_loss_pct=0.15,           # -15% ROI
+        base_tsl_gap=1.25,
+        cooldown_seconds=900,
+    ):
+        self.target_profit_pct = target_profit_pct
+        self.breakeven_trigger_pct = breakeven_trigger_pct
+        self.max_loss_pct = max_loss_pct
         self.base_tsl_gap = base_tsl_gap
-        self.state = self._load_state()
+        self.cooldown_seconds = cooldown_seconds
+        # ... বিদ্যমান state ইনিশিয়ালাইজেশন এখানে থাকবে
 
     def _load_state(self):
         if os.path.exists(STATE_FILE):
@@ -87,9 +96,19 @@ class TradeGuardAndExitManager:
         return True
 
     def evaluate_open_position(
-        self, side, entry_price, current_price, unrealised_pnl, atr_15m=0.0
+        self, side, entry_price, current_price, unrealised_pnl, used_margin, atr_15m=0.0
     ):
-        if unrealised_pnl >= self.target_profit:
+        if used_margin is None or used_margin <= 0:
+            return "HOLD", None
+
+        roi_pct = float(unrealised_pnl) / float(used_margin)
+
+        # ১. হার্ড ম্যাক্স লস (-15% ROI)
+        if roi_pct <= -abs(self.max_loss_pct):
+            return "CLOSE_SL", current_price
+
+        # ২. টেক প্রফিট (+45% ROI)
+        if roi_pct >= self.target_profit_pct:
             return "CLOSE_TP", current_price
 
         dynamic_gap = max(self.base_tsl_gap, float(atr_15m or 0.0) * 1.2)
@@ -101,14 +120,14 @@ class TradeGuardAndExitManager:
 
             stop_price = self.state["peak_price"] - dynamic_gap
 
-            # PnL >= $1.50 হলে এন্ট্রি প্রাইসের সামান্য ওপরে লক
-            if unrealised_pnl >= self.breakeven_trigger:
+            # ৩. ব্রেক-ইভেন লক (+22% ROI)
+            if roi_pct >= self.breakeven_trigger_pct:
                 self.state["breakeven_locked"] = True
-                stop_price = max(stop_price, entry_price + 0.05)
+                stop_price = max(stop_price, entry_price * 1.001)
 
-            # PnL >= $3.00 হলে আরও ওপরে প্রফিট লক (প্রাইস স্কেলে +$0.35 অফসেট)
-            if unrealised_pnl >= 3.00:
-                stop_price = max(stop_price, entry_price + 0.35)
+            # ৪. পার্সিয়াল প্রফিট লক (+33.75% ROI)
+            if roi_pct >= (self.target_profit_pct * 0.75):
+                stop_price = max(stop_price, entry_price * 1.003)
 
             self._save_state()
             if current_price <= stop_price:
@@ -120,14 +139,12 @@ class TradeGuardAndExitManager:
 
             stop_price = self.state["peak_price"] + dynamic_gap
 
-            # PnL >= $1.50 হলে এন্ট্রি প্রাইসের সামান্য নিচে লক
-            if unrealised_pnl >= self.breakeven_trigger:
+            if roi_pct >= self.breakeven_trigger_pct:
                 self.state["breakeven_locked"] = True
-                stop_price = min(stop_price, entry_price - 0.05)
+                stop_price = min(stop_price, entry_price * 0.999)
 
-            # PnL >= $3.00 হলে আরও নিচে প্রফিট লক (প্রাইস স্কেলে -$0.35 অফসেট)
-            if unrealised_pnl >= 3.00:
-                stop_price = min(stop_price, entry_price - 0.35)
+            if roi_pct >= (self.target_profit_pct * 0.75):
+                stop_price = min(stop_price, entry_price * 0.997)
 
             self._save_state()
             if current_price >= stop_price:
