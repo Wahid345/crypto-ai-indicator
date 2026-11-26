@@ -42,10 +42,9 @@ exchange_config = {
 }
 
 guard = TradeGuardAndExitManager(
-   target_profit_pct=0.45,
-    breakeven_trigger_pct=0.22,
+    target_net_profit_usd=0.50,
+    estimated_roundtrip_fee_usd=0.08,
     max_loss_pct=0.15,
-    base_tsl_gap=1.25,
     cooldown_seconds=900,
 )
 # --- এখানে বসাবেন ---
