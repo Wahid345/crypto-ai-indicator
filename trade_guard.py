@@ -17,24 +17,26 @@ def _normalize_ts(ts):
 class TradeGuardAndExitManager:
     def __init__(
         self,
-        target_profit_pct=0.45,
-        breakeven_trigger_pct=0.22,
+        target_net_profit_usd=0.50,
+        estimated_roundtrip_fee_usd=0.08,
         max_loss_pct=0.15,
-        base_tsl_gap=1.25,
-        cooldown_seconds=900,
-        state_file="trade_guard_state.json",
+        cooldown_seconds=COOLDOWN_SECONDS,
+        state_file=STATE_FILE,
     ):
-        self.target_profit_pct = target_profit_pct
-        self.breakeven_trigger_pct = breakeven_trigger_pct
-        self.max_loss_pct = max_loss_pct
-        self.base_tsl_gap = base_tsl_gap
-        self.cooldown_seconds = cooldown_seconds
-        self.state_file = state_file
+        self.target_net_profit_usd = float(target_net_profit_usd)
+        self.estimated_roundtrip_fee_usd = float(estimated_roundtrip_fee_usd)
+        self.max_loss_pct = float(max_loss_pct)
+        self.cooldown_seconds = int(cooldown_seconds)
+        self.state_file = state_file or STATE_FILE
 
         self.state = {
+            "in_position": False,
+            "entry_price": None,
             "peak_price": None,
-            "breakeven_locked": False,
-            "last_trade_closed_at": 0.0,
+            "peak_pnl": 0.0,
+            "profit_armed": False,
+            "last_close_time": 0.0,
+            "last_closed_candle_ts": None,
             "last_reason": None,
         }
         self._load_state()
@@ -50,29 +52,49 @@ class TradeGuardAndExitManager:
                 pass
 
     def _save_state(self):
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=2)
+        try:
+            with open(self.state_file, "w", encoding="utf-8") as f:
+                json.dump(self.state, f, indent=2)
+        except Exception:
+            pass
+
+    def on_trade_opened(self, entry_price, candle_ts=None):
+        """নতুন ট্রেড ওপেন হওয়ার সাথে সাথে পুরনো সব স্টেট রিসেট করবে।"""
+        self.state["in_position"] = True
+        self.state["entry_price"] = float(entry_price) if entry_price else None
+        self.state["peak_price"] = float(entry_price) if entry_price else None
+        self.state["peak_pnl"] = 0.0
+        self.state["profit_armed"] = False
+        norm_ts = _normalize_ts(candle_ts)
+        if norm_ts is not None:
+            self.state["last_opened_candle_ts"] = norm_ts
+        self._save_state()
 
     def is_in_cooldown(self, current_candle_ts=None):
-        if time.time() - self.state.get("last_close_time", 0) < COOLDOWN_SECONDS:
+        last_close = float(self.state.get("last_close_time") or 0.0)
+        if last_close > 0 and (time.time() - last_close) < self.cooldown_seconds:
             return True
+
         norm_ts = _normalize_ts(current_candle_ts)
-        if (
-            norm_ts is not None
-            and self.state.get("last_closed_candle_ts") == norm_ts
-        ):
+        last_candle = self.state.get("last_closed_candle_ts")
+        if norm_ts is not None and last_candle is not None and int(last_candle) == norm_ts:
             return True
+
         return False
 
     def on_trade_closed(self, candle_ts=None, reason=""):
+        self.state["in_position"] = False
+        self.state["entry_price"] = None
+        self.state["peak_price"] = None
+        self.state["peak_pnl"] = 0.0
+        self.state["profit_armed"] = False
         self.state["last_close_time"] = time.time()
         norm_ts = _normalize_ts(candle_ts)
         if norm_ts is not None:
             self.state["last_closed_candle_ts"] = norm_ts
-        self.state["breakeven_locked"] = False
-        self.state["peak_price"] = None
+        self.state["last_reason"] = reason
         self._save_state()
-        print(f"[GUARD] Closed ({reason}). Cooldown {COOLDOWN_SECONDS}s started.", flush=True)
+        print(f"[GUARD] Closed ({reason}). Cooldown {self.cooldown_seconds}s started.", flush=True)
 
     def can_enter_trade(
         self,
@@ -83,6 +105,9 @@ class TradeGuardAndExitManager:
         ai_confidence,
         min_conf=65.0,
     ):
+        if self.state.get("in_position"):
+            return False
+
         if not is_candle_closed:
             return False
 
@@ -106,56 +131,33 @@ class TradeGuardAndExitManager:
     def evaluate_open_position(
         self, side, entry_price, current_price, unrealised_pnl, used_margin, atr_15m=0.0
     ):
-        if used_margin is None or used_margin <= 0:
+        if used_margin is None or float(used_margin) <= 0:
             return "HOLD", None
 
-        roi_pct = float(unrealised_pnl) / float(used_margin)
+        pnl = float(unrealised_pnl or 0.0)
+        margin = float(used_margin)
+        price = float(current_price or 0.0)
+        roi_pct = pnl / margin
 
         # ১. হার্ড ম্যাক্স লস (-15% ROI)
         if roi_pct <= -abs(self.max_loss_pct):
-            return "CLOSE_SL", current_price
+            return "CLOSE_SL", price
 
-        # ২. টেক প্রফিট (+45% ROI)
-        if roi_pct >= self.target_profit_pct:
-            return "CLOSE_TP", current_price
+        # ২. ফি বাদ দিয়ে নেট ~$0.50 প্রফিট টার্গেট (Gross PnL >= 0.50 + roundtrip fee)
+        gross_target_for_net_50c = self.target_net_profit_usd + self.estimated_roundtrip_fee_usd
+        if pnl >= gross_target_for_net_50c:
+            return "CLOSE_TP", price
 
-        dynamic_gap = max(self.base_tsl_gap, float(atr_15m or 0.0) * 1.2)
-        side_norm = (side or "").lower()
+        # ৩. প্রফিট আর্মড হলে (যেমন Gross PnL >= $0.45 ছুঁলে) নিচে নেমে গেলে লাভ ধরে রাখা
+        if pnl > self.state.get("peak_pnl", 0.0):
+            self.state["peak_pnl"] = pnl
+        if pnl >= 0.45:
+            self.state["profit_armed"] = True
 
-        if side_norm in ("buy", "long"):
-            if self.state["peak_price"] is None or current_price > self.state["peak_price"]:
-                self.state["peak_price"] = current_price
+        self._save_state()
 
-            stop_price = self.state["peak_price"] - dynamic_gap
-
-            # ৩. ব্রেক-ইভেন লক (+22% ROI)
-            if roi_pct >= self.breakeven_trigger_pct:
-                self.state["breakeven_locked"] = True
-                stop_price = max(stop_price, entry_price * 1.001)
-
-            # ৪. পার্সিয়াল প্রফিট লক (+33.75% ROI)
-            if roi_pct >= (self.target_profit_pct * 0.75):
-                stop_price = max(stop_price, entry_price * 1.003)
-
-            self._save_state()
-            if current_price <= stop_price:
-                return "CLOSE_SL", stop_price
-
-        elif side_norm in ("sell", "short"):
-            if self.state["peak_price"] is None or current_price < self.state["peak_price"]:
-                self.state["peak_price"] = current_price
-
-            stop_price = self.state["peak_price"] + dynamic_gap
-
-            if roi_pct >= self.breakeven_trigger_pct:
-                self.state["breakeven_locked"] = True
-                stop_price = min(stop_price, entry_price * 0.999)
-
-            if roi_pct >= (self.target_profit_pct * 0.75):
-                stop_price = min(stop_price, entry_price * 0.997)
-
-            self._save_state()
-            if current_price >= stop_price:
-                return "CLOSE_SL", stop_price
+        # লাভ $0.45+ ছোঁয়ার পর যদি কমে $0.15-এর নিচে নেমে আসে, তবে লসে না গিয়ে প্রফিটে ক্লোজ
+        if self.state.get("profit_armed") and pnl <= 0.15:
+            return "CLOSE_TP", price
 
         return "HOLD", None

@@ -225,41 +225,53 @@ def check_existing_position(symbol):
 # ==================== ORDER PLACEMENT (MAINNET) ====================
 
 
-def send_gate_mainnet_order(symbol, side, contracts):
-    global active_tsl  # গ্লোবাল ভেরিয়েবল ব্যবহার করার জন্য
+def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing=False):
+    global active_tsl
     settle_symbol = symbol.replace('/', '_')
-    
-    # ১. অর্ডার প্লেস করার আগে লিভারেজ ২০x (20) সেট করার রিকোয়েস্ট
-    try:
-        lev_endpoint = f"/futures/usdt/lever?contract={settle_symbol}&leverage=20"
-        lev_url = GATE_HOST + GATE_PREFIX + lev_endpoint
-        
-        lev_timestamp = str(int(time.time()))
-        lev_s = f"POST\n{GATE_PREFIX + lev_endpoint}\n\n\n{lev_timestamp}"
-        lev_signature = hmac.new(SECRET_KEY.encode('utf-8'), lev_s.encode('utf-8'), hashlib.sha512).hexdigest()
-        
-        lev_headers = {
-            'Accept': 'application/json',
-            'Content-Type': 'application/json',
-            'KEY': API_KEY,
-            'Timestamp': lev_timestamp,
-            'SIGN': lev_signature
-        }
-        
-        lev_response = requests.post(lev_url, headers=lev_headers, timeout=10)
-        if lev_response.status_code in [200, 201]:
-            print(f"✅ Leverage successfully set to 20x for {symbol}", flush=True)
-        else:
-            print(f"⚠️ Failed to set leverage (Status {lev_response.status_code}): {lev_response.text}", flush=True)
-    except Exception as e:
-        print(f"⚠️ Leverage Request Exception: {e}", flush=True)
+    target_leverage = 15
+
+    # ১. অর্ডার প্লেস করার আগে লিভারেজ 15x সেট করার রিকোয়েস্ট
+    if not is_closing:
+        try:
+            lev_path = f"/futures/usdt/positions/{settle_symbol}/leverage"
+            lev_query = f"leverage={target_leverage}"
+            lev_url = f"{GATE_HOST}{GATE_PREFIX}{lev_path}?{lev_query}"
+
+            lev_timestamp = str(int(time.time()))
+            lev_s = f"POST\n{GATE_PREFIX}{lev_path}\n{lev_query}\n\n{lev_timestamp}"
+            lev_signature = hmac.new(
+                SECRET_KEY.encode('utf-8'),
+                lev_s.encode('utf-8'),
+                hashlib.sha512
+            ).hexdigest()
+
+            lev_headers = {
+                'Accept': 'application/json',
+                'Content-Type': 'application/json',
+                'KEY': API_KEY,
+                'Timestamp': lev_timestamp,
+                'SIGN': lev_signature
+            }
+
+            lev_response = requests.post(lev_url, headers=lev_headers, timeout=10)
+            if lev_response.status_code in [200, 201]:
+                print(f"✅ Leverage successfully set to {target_leverage}x for {symbol}", flush=True)
+            else:
+                print(f"⚠️ Failed to set leverage (Status {lev_response.status_code}): {lev_response.text}", flush=True)
+        except Exception as e:
+            print(f"⚠️ Leverage Request Exception: {e}", flush=True)
 
     # ২. মূল অর্ডার প্লেস করার লজিক
     endpoint = "/futures/usdt/orders"
     url = GATE_HOST + GATE_PREFIX + endpoint
-    
-    size = int(contracts) if side == 'buy' else -int(contracts)
-    
+
+    qty = abs(int(contracts))
+    if qty <= 0:
+        print("❌ Invalid contracts count (<= 0). Order aborted.", flush=True)
+        return None
+
+    size = qty if side == 'buy' else -qty
+
     body = {
         "contract": settle_symbol,
         "size": size,
@@ -267,14 +279,14 @@ def send_gate_mainnet_order(symbol, side, contracts):
         "tif": "ioc",
         "text": "t-ai-bot"
     }
-    
+
     payload_str = json.dumps(body, separators=(',', ':'))
     timestamp = str(int(time.time()))
-    
+
     hashed_payload = hashlib.sha512(payload_str.encode('utf-8')).hexdigest()
     s = f"POST\n{GATE_PREFIX + endpoint}\n\n{hashed_payload}\n{timestamp}"
     signature = hmac.new(SECRET_KEY.encode('utf-8'), s.encode('utf-8'), hashlib.sha512).hexdigest()
-    
+
     headers = {
         'Accept': 'application/json',
         'Content-Type': 'application/json',
@@ -282,26 +294,41 @@ def send_gate_mainnet_order(symbol, side, contracts):
         'Timestamp': timestamp,
         'SIGN': signature
     }
-    
+
     try:
         response = requests.post(url, headers=headers, data=payload_str, timeout=10)
-        result = response.json()
-        
+        try:
+            result = response.json()
+        except ValueError:
+            print(f"❌ Non-JSON response [{response.status_code}]: {response.text}", flush=True)
+            return None
+
         if response.status_code in [200, 201] and 'id' in result:
             order_id = result.get('id')
             print(f"✅ Mainnet Order Placed Successfully! ID: {order_id}", flush=True)
-            send_telegram_alert(f"🟢 *Mainnet Live Order Executed (20x)*\nSymbol: `{symbol}`\nID: `{order_id}`", SIGNAL_CHAT_ID)
-            
-            # 🛡️ অর্ডার সফল হওয়ার সাথে সাথে TSL এখানে ইনিশিয়ালাইজ হবে
-            entry_p = float(current_price)  # বর্তমান মার্কেট প্রাইস
-            active_tsl = TrailingStopLossManager(
-                entry_price=entry_p,
-                position_type=side,
-                initial_sl_distance=1.25,
-                trailing_distance=1.25
-            )
-            print(f"🛡️ TSL Active | Entry: {entry_p} | Initial SL: {active_tsl.current_sl}", flush=True)
-            
+
+            if not is_closing:
+                send_telegram_alert(
+                    f"🟢 *Mainnet Live Order Executed ({target_leverage}x)*\nSymbol: `{symbol}`\nID: `{order_id}`",
+                    SIGNAL_CHAT_ID
+                )
+
+                raw_price = result.get("fill_price") or result.get("price") or mark_price
+                entry_p = float(raw_price) if raw_price is not None else 0.0
+
+                if entry_p > 0:
+                    active_tsl = TrailingStopLossManager(
+                        entry_price=entry_p,
+                        position_type=side,
+                        initial_sl_distance=1.25,
+                        trailing_distance=1.25
+                    )
+                    if "guard" in globals() and hasattr(guard, "on_trade_opened"):
+                        guard.on_trade_opened(entry_price=entry_p)
+                    print(f"🛡️ TSL Active | Entry: {entry_p} | Initial SL: {active_tsl.current_sl}", flush=True)
+                else:
+                    print("⚠️ Could not determine valid entry price for TSL initialization.", flush=True)
+
             return result
         else:
             print(f"❌ API Error [{response.status_code}]: {result}", flush=True)
@@ -443,11 +470,10 @@ def run_trading_bot():
 
             if is_active:
                 pos_item = pos_data[0] if isinstance(pos_data, list) and len(pos_data) > 0 else pos_data
-                unrealised_pnl = float(pos_item.get('unrealised_pnl', 0))
-                size = float(pos_item.get('size', 0))
-                mark_price = float(pos_item.get('mark_price', 0))
-                entry_price = float(pos_item.get('entry_price', mark_price))
-                # Gate.io / CCXT রেসপন্স অনুযায়ী 'margin' বা 'initial_margin' কি-নাম চেক করুন
+                unrealised_pnl = float(pos_item.get('unrealised_pnl', 0.0))
+                size = float(pos_item.get('size', 0.0))
+                mark_price = float(pos_item.get('mark_price', 0.0))
+                entry_price = float(pos_item.get('entry_price') or mark_price or 0.0)
                 used_margin = float(pos_item.get('margin') or pos_item.get('initial_margin') or 0.0)
                 position_side = 'buy' if size > 0 else 'sell'
 
@@ -471,12 +497,14 @@ def run_trading_bot():
 
                 if action in ("CLOSE_TP", "CLOSE_SL"):
                     print(f"🛑 {action} triggered at mark ${mark_price} (trigger: {trigger_price}). Closing...", flush=True)
-                    success = send_gate_mainnet_order(
+                    result = send_gate_mainnet_order(
                         symbol=symbol,
                         side=close_side,
                         contracts=abs(int(size)),
+                        mark_price=mark_price,
+                        is_closing=True,  # ক্লোজ অর্ডারে নতুন TSL চালু না করার ফ্ল্যাগ
                     )
-                    if success:
+                    if result:
                         guard.on_trade_closed(reason=f"{action} @ {mark_price}")
                         send_telegram_alert(
                             f"📌 *Position Closed ({action})!*\nSymbol: `{symbol}`\nPnL: `${unrealised_pnl:.2f}` (`{roi_display:+.2f}%`)",
