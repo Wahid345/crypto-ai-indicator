@@ -8,18 +8,14 @@ import numpy as np
 import ta
 import time
 import schedule
-import hashlib 
-import hmac     
-import json     
+import hashlib
+import hmac
+import json
 from datetime import datetime
 from xgboost import XGBClassifier
 from flask import Flask
-from trailing_stop import TrailingStopLossManager
 from trade_guard import TradeGuardAndExitManager
 
-
-global active_tsl
-active_tsl = None
 # ==================== CONFIGURATION ====================
 API_KEY = os.environ.get('GATE_API_KEY', 'a9c34f7d3ce1bdfb7d80ae11e8d69f73')
 SECRET_KEY = os.environ.get('GATE_SECRET_KEY', '4782ce9313e6961419fd3f2bc8988d5d67d6000ec3b1aff817068fa410b8a5c7')
@@ -42,15 +38,23 @@ exchange_config = {
 }
 
 guard = TradeGuardAndExitManager(
-    target_net_profit_usd=0.50,
-    estimated_roundtrip_fee_usd=0.08,
     max_loss_pct=0.15,
-    cooldown_seconds=900,
+    floor_4_7_pct=0.047,
+    floor_15_pct=0.15,
+    trail_start_pct=0.22,
+    trail_gap_pct=0.05,
+    tp_stages=(
+        (0.30, 0.30, 0.15),
+        (0.60, 0.30, 0.45),
+        (0.90, 0.30, 0.70),
+    ),
+    cooldown_seconds=300,
 )
-# --- এখানে বসাবেন ---
+
 MAX_MARGIN_RATIO = 0.70
 MAX_CONTRACTS = 10
 LEVERAGE = 15
+
 
 def get_contracts_from_margin_ratio(
     available_usdt: float,
@@ -68,17 +72,20 @@ def get_contracts_from_margin_ratio(
     contracts = int(notional_value // (mark_price * contract_size))
     return max(0, min(contracts, max_contracts))
 
+
 exchange = ccxt.gate(exchange_config)
 exchange.load_markets()
 
 app = Flask(__name__)
 
+
 @app.route('/')
 def home():
     return "SOL AI Trading Bot is Running 24/7", 200
 
+
 def self_ping_loop():
-    url = "https://crypto-ai-indicator.onrender.com"  
+    url = "https://crypto-ai-indicator.onrender.com"
     while True:
         try:
             time.sleep(300)
@@ -87,13 +94,16 @@ def self_ping_loop():
         except Exception as e:
             print(f"⚠️ Self-ping error: {e}", flush=True)
 
+
 def send_daily_profit_summary():
     try:
         print("📊 Generating daily profit summary...", flush=True)
     except Exception as e:
         print(f"❌ Error in daily summary: {e}", flush=True)
 
+
 schedule.every().day.at("23:58").do(send_daily_profit_summary)
+
 
 def start_dummy_server():
     try:
@@ -103,6 +113,7 @@ def start_dummy_server():
         server.serve_forever()
     except Exception as e:
         print(f"❌ Dummy server bind error: {e}", flush=True)
+
 
 def send_telegram_alert(message, chat_id):
     if not BOT_TOKEN or not chat_id:
@@ -114,63 +125,76 @@ def send_telegram_alert(message, chat_id):
     except Exception as e:
         print(f"Telegram Error: {e}", flush=True)
 
+
 def fetch_crypto_data(symbol='SOL/USDT', timeframe='15m', limit=500):
     ohlcv = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
     df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
     df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
     return df
 
+
 def prepare_features(df):
     df['RSI'] = ta.momentum.rsi(df['close'], window=14)
     df['EMA_20'] = ta.trend.ema_indicator(df['close'], window=20)
     df['EMA_50'] = ta.trend.ema_indicator(df['close'], window=50)
-    
+
     macd = ta.trend.MACD(df['close'])
     df['MACD'] = macd.macd()
     df['MACD_Signal'] = macd.macd_signal()
-    
+
     bollinger = ta.volatility.BollingerBands(df['close'])
     df['BB_High'] = bollinger.bollinger_hband()
     df['BB_Low'] = bollinger.bollinger_lband()
     df['BB_Width'] = df['BB_High'] - df['BB_Low']
-    
+
     df['ATR'] = ta.volatility.average_true_range(df['high'], df['low'], df['close'], window=14)
     df['Body_Size'] = (df['close'] - df['open']).abs()
     df['Upper_Shadow'] = df['high'] - df[['open', 'close']].max(axis=1)
     df['Lower_Shadow'] = df[['open', 'close']].min(axis=1) - df['low']
     df['Return'] = df['close'].pct_change()
-    
+
     df['Target'] = np.where(df['close'].shift(-1) > df['close'], 1, 0)
     df = df.dropna()
     return df
 
+
 def train_and_predict(df):
-    features = ['RSI', 'EMA_20', 'EMA_50', 'MACD', 'MACD_Signal', 'BB_Width', 'ATR', 'Body_Size', 'Upper_Shadow', 'Lower_Shadow', 'Return']
+    features = [
+        'RSI', 'EMA_20', 'EMA_50', 'MACD', 'MACD_Signal',
+        'BB_Width', 'ATR', 'Body_Size', 'Upper_Shadow', 'Lower_Shadow', 'Return'
+    ]
     X = df[features]
     y = df['Target']
-    
+
     X_train, y_train = X.iloc[:-1], y.iloc[:-1]
-    
-    model = XGBClassifier(n_estimators=150, learning_rate=0.05, max_depth=4, random_state=42, eval_metric='logloss')
+
+    model = XGBClassifier(
+        n_estimators=150,
+        learning_rate=0.05,
+        max_depth=4,
+        random_state=42,
+        eval_metric='logloss',
+    )
     model.fit(X_train, y_train)
-    
+
     latest_features = X.iloc[[-1]]
     prediction = model.predict(latest_features)[0]
     probabilities = model.predict_proba(latest_features)[0]
     confidence = max(probabilities) * 100
-    
+
     return prediction, confidence
 
+
 # ==================== LEVERAGE & MARGIN SETUP ====================
-def set_isolated_leverage(symbol='SOL/USDT', leverage=10):
+def set_isolated_leverage(symbol='SOL/USDT', leverage=LEVERAGE):
     endpoint = f"/futures/usdt/positions/{symbol.replace('/', '_')}/leverage"
     url = GATE_HOST + GATE_PREFIX + endpoint + f"?leverage={leverage}"
-    
+
     timestamp = str(int(time.time()))
     hashed_payload = hashlib.sha512("".encode('utf-8')).hexdigest()
     s = f"POST\n{GATE_PREFIX + endpoint}\nleverage={leverage}\n{hashed_payload}\n{timestamp}"
     signature = hmac.new(SECRET_KEY.encode('utf-8'), s.encode('utf-8'), hashlib.sha512).hexdigest()
-    
+
     headers = {
         'Accept': 'application/json',
         'Content-Type': 'application/json',
@@ -187,16 +211,17 @@ def set_isolated_leverage(symbol='SOL/USDT', leverage=10):
     except Exception as e:
         print(f"⚠️ Leverage setting error: {e}", flush=True)
 
+
 # ==================== POSITION CHECK FUNCTION ====================
 def check_existing_position(symbol):
     endpoint = f"/futures/usdt/positions/{symbol.replace('/', '_')}"
     url = GATE_HOST + GATE_PREFIX + endpoint
-    
+
     timestamp = str(int(time.time()))
     hashed_payload = hashlib.sha512("".encode('utf-8')).hexdigest()
     s = f"GET\n{GATE_PREFIX + endpoint}\n\n{hashed_payload}\n{timestamp}"
     signature = hmac.new(SECRET_KEY.encode('utf-8'), s.encode('utf-8'), hashlib.sha512).hexdigest()
-    
+
     headers = {
         'Accept': 'application/json',
         'Content-Type': 'application/json',
@@ -204,7 +229,7 @@ def check_existing_position(symbol):
         'Timestamp': timestamp,
         'SIGN': signature
     }
-    
+
     try:
         response = requests.get(url, headers=headers, timeout=10)
         if response.status_code == 200:
@@ -221,15 +246,12 @@ def check_existing_position(symbol):
         print(f"⚠️ Error checking position: {e}", flush=True)
         return False, None
 
+
 # ==================== ORDER PLACEMENT (MAINNET) ====================
-
-
-def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing=False):
-    global active_tsl
+def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing=False, candle_ts=None):
     settle_symbol = symbol.replace('/', '_')
-    target_leverage = 15
+    target_leverage = LEVERAGE
 
-    # ১. অর্ডার প্লেস করার আগে লিভারেজ 15x সেট করার রিকোয়েস্ট
     if not is_closing:
         try:
             lev_path = f"/futures/usdt/positions/{settle_symbol}/leverage"
@@ -260,7 +282,6 @@ def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing
         except Exception as e:
             print(f"⚠️ Leverage Request Exception: {e}", flush=True)
 
-    # ২. মূল অর্ডার প্লেস করার লজিক
     endpoint = "/futures/usdt/orders"
     url = GATE_HOST + GATE_PREFIX + endpoint
 
@@ -314,19 +335,12 @@ def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing
 
                 raw_price = result.get("fill_price") or result.get("price") or mark_price
                 entry_p = float(raw_price) if raw_price is not None else 0.0
-
-                if entry_p > 0:
-                    active_tsl = TrailingStopLossManager(
-                        entry_price=entry_p,
-                        position_type=side,
-                        initial_sl_distance=1.25,
-                        trailing_distance=1.25
-                    )
-                    if "guard" in globals() and hasattr(guard, "on_trade_opened"):
-                        guard.on_trade_opened(entry_price=entry_p)
-                    print(f"🛡️ TSL Active | Entry: {entry_p} | Initial SL: {active_tsl.current_sl}", flush=True)
-                else:
-                    print("⚠️ Could not determine valid entry price for TSL initialization.", flush=True)
+                guard.on_trade_opened(
+                    entry_price=entry_p if entry_p > 0 else None,
+                    contracts=qty,
+                    candle_ts=candle_ts,
+                )
+                print(f"🛡️ Dynamic Trailing Floor Guard Active | Entry: {entry_p} | Qty: {qty}", flush=True)
 
             return result
         else:
@@ -336,18 +350,17 @@ def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing
         print(f"❌ Request Exception: {e}", flush=True)
         return None
 
-    
+
 def process_symbol(symbol='SOL/USDT'):
     print(f"Checking 2-Timeframe (15m, 1h) Confluence for {symbol} (Min Confidence: 65%)...", flush=True)
 
     try:
-        has_position, pos_info = check_existing_position(symbol)
+        has_position, _ = check_existing_position(symbol)
 
         if has_position:
             print("🔒 Position already active. Skipping new trade execution.", flush=True)
             return
 
-        # ১. 15m এবং 1h টাইমফ্রেমের ডেটা ফেচ করা
         df_1h = fetch_crypto_data(symbol, timeframe='1h', limit=100)
         df_15m = fetch_crypto_data(symbol, timeframe='15m', limit=500)
 
@@ -363,12 +376,10 @@ def process_symbol(symbol='SOL/USDT'):
 
         is_candle_closed = len(df_15m) >= 2
 
-        # ২. 15m এআই মডেল প্রেডিকশন
         df_15m_feat = prepare_features(df_15m.iloc[:-1] if len(df_15m) >= 2 else df_15m)
         prediction, confidence = train_and_predict(df_15m_feat)
         signal_side = 'buy' if prediction == 1 else 'sell'
 
-        # ৩. 1h টাইমফ্রেমের ট্রেন্ড কনফার্মেশন (EMA20)
         df_1h_feat = prepare_features(df_1h.iloc[:-1] if len(df_1h) >= 2 else df_1h)
         close_1h = float(df_1h_feat['close'].iloc[-1])
         ema20_1h = float(df_1h_feat['EMA_20'].iloc[-1])
@@ -390,7 +401,6 @@ def process_symbol(symbol='SOL/USDT'):
             flush=True,
         )
 
-        # ৪. এন্ট্রি যাচাই
         allowed = guard.can_enter_trade(
             signal=signal_side,
             htf_1h_trend=htf_1h_trend,
@@ -401,7 +411,6 @@ def process_symbol(symbol='SOL/USDT'):
         )
 
         if allowed:
-            # ৫. ফিউচার্স অ্যাভেইলেবল USDT ব্যালেন্স বের করা
             balance_info = exchange.fetch_balance()
             available_usdt = float(
                 (balance_info.get('USDT') or {}).get('free')
@@ -409,7 +418,6 @@ def process_symbol(symbol='SOL/USDT'):
                 or 0.0
             )
 
-            # ৬. কারেন্ট/মার্ক প্রাইস ও মার্কেটের contract_size নেওয়া
             ticker = exchange.fetch_ticker(symbol)
             info_dict = ticker.get('info') or {}
             mark_price = float(
@@ -422,7 +430,6 @@ def process_symbol(symbol='SOL/USDT'):
             market_info = exchange.market(symbol)
             contract_size = float(market_info.get('contractSize') or 1.0)
 
-            # ৭. ৭০% মার্জিন ক্যাপ ও ১৫x লিভারেজ অনুযায়ী কন্ট্রাক্ট সংখ্যা হিসাব
             contracts = get_contracts_from_margin_ratio(
                 available_usdt=available_usdt,
                 mark_price=mark_price,
@@ -445,21 +452,27 @@ def process_symbol(symbol='SOL/USDT'):
                 f"Confidence: {confidence:.2f}% ({LEVERAGE}x, {MAX_MARGIN_RATIO * 100:.0f}% margin).",
                 flush=True,
             )
-            send_gate_mainnet_order(symbol=symbol, side=signal_side, contracts=contracts)
+            send_gate_mainnet_order(
+                symbol=symbol,
+                side=signal_side,
+                contracts=contracts,
+                mark_price=mark_price,
+                is_closing=False,
+                candle_ts=current_candle_ts,
+            )
         else:
             print("⚠️ Entry blocked by TradeGuard (Cooldown / Candle Lock / 1h Trend / Confidence).", flush=True)
 
     except Exception as e:
         print(f"❌ Error in process_symbol: {e}", flush=True)
-             # ==================== MAIN TRADING LOOP ====================
 
 
+# ==================== MAIN TRADING LOOP ====================
 def run_trading_bot():
-    global active_tsl
     print("🚀 SOL-Focused AI Mainnet Trading Bot [Active with Daily Summary]...", flush=True)
     symbol = 'SOL/USDT'
 
-    set_isolated_leverage(symbol, leverage=15)  # লিভারেজ ১৫x নিশ্চিত করা
+    set_isolated_leverage(symbol, leverage=LEVERAGE)
 
     while True:
         try:
@@ -476,32 +489,93 @@ def run_trading_bot():
                 used_margin = float(pos_item.get('margin') or pos_item.get('initial_margin') or 0.0)
                 position_side = 'buy' if size > 0 else 'sell'
 
-                atr_15m = 0.0
+                total_contracts = abs(int(size))
+
+                if not guard.state.get("in_position"):
+                    guard.on_trade_opened(entry_price=entry_price, contracts=total_contracts)
+                elif not guard.state.get("initial_contracts"):
+                    guard.state["initial_contracts"] = total_contracts
+                    guard._save_state()
 
                 roi_display = (unrealised_pnl / used_margin * 100) if used_margin > 0 else 0.0
+                floor_val = guard.state.get("floor_roi")
+                floor_display = f"{floor_val * 100:+.1f}%" if floor_val is not None else "None"
+
                 print(
-                    f"📊 Active Position Live PnL: ${unrealised_pnl:.2f} USDT ({roi_display:+.2f}% ROI) | Mark Price: ${mark_price}",
+                    f"📊 Active Position Live PnL: ${unrealised_pnl:.2f} USDT ({roi_display:+.2f}% ROI) | "
+                    f"Floor: {floor_display} | Mark Price: ${mark_price}",
                     flush=True,
                 )
 
                 close_side = 'sell' if size > 0 else 'buy'
-                action, trigger_price = guard.evaluate_open_position(
+
+                action, payload = guard.evaluate_open_position(
                     side=position_side,
                     entry_price=entry_price,
                     current_price=mark_price,
                     unrealised_pnl=unrealised_pnl,
                     used_margin=used_margin,
-                    atr_15m=atr_15m,
+                    atr_15m=0.0,
                 )
 
-                if action in ("CLOSE_TP", "CLOSE_SL"):
-                    print(f"🛑 {action} triggered at mark ${mark_price} (trigger: {trigger_price}). Closing...", flush=True)
+                if isinstance(action, str) and action.startswith("PARTIAL_CLOSE_"):
+                    stage_info = payload if isinstance(payload, dict) else {}
+                    stage_roi = float(stage_info.get("stage_roi") or 0.0)
+                    close_ratio = float(stage_info.get("close_ratio") or 0.30)
+                    hard_floor = float(stage_info.get("hard_floor") or 0.0)
+
+                    base_qty = int(guard.state.get("initial_contracts") or total_contracts)
+                    partial_qty = int(round(base_qty * close_ratio))
+                    if partial_qty <= 0:
+                        partial_qty = 1
+
+                    if partial_qty >= total_contracts:
+                        partial_qty = total_contracts - 1
+
+                    if partial_qty > 0:
+                        print(
+                            f"✂️ {action} triggered at {roi_display:+.2f}% ROI! Closing {partial_qty}/{total_contracts} contracts...",
+                            flush=True,
+                        )
+                        result = send_gate_mainnet_order(
+                            symbol=symbol,
+                            side=close_side,
+                            contracts=partial_qty,
+                            mark_price=mark_price,
+                            is_closing=True,
+                        )
+                        if result:
+                            guard.on_stage_completed(
+                                stage_roi=stage_roi,
+                                locked_floor=hard_floor,
+                                reason=f"{action} ({partial_qty}/{total_contracts}) @ {mark_price}",
+                            )
+                            send_telegram_alert(
+                                f"✂️ *Partial Profit Booked ({action})!*\nSymbol: `{symbol}`\nClosed: `{partial_qty}/{total_contracts}` contracts\nHard Floor: `+{hard_floor * 100:.1f}%` ROI",
+                                TRADE_CHAT_ID,
+                            )
+                    else:
+                        guard.on_stage_completed(
+                            stage_roi=stage_roi,
+                            locked_floor=hard_floor,
+                            reason=f"{action}_FLOOR_ONLY",
+                        )
+                        print(
+                            f"ℹ️ {action} reached with {total_contracts} contract(s); locked floor +{hard_floor * 100:.1f}% ROI.",
+                            flush=True,
+                        )
+
+                    time.sleep(5)
+                    continue
+
+                if action != "HOLD":
+                    print(f"🛑 {action} triggered at mark ${mark_price} (trigger: {payload}). Closing...", flush=True)
                     result = send_gate_mainnet_order(
                         symbol=symbol,
                         side=close_side,
-                        contracts=abs(int(size)),
+                        contracts=total_contracts,
                         mark_price=mark_price,
-                        is_closing=True,  # ক্লোজ অর্ডারে নতুন TSL চালু না করার ফ্ল্যাগ
+                        is_closing=True,
                     )
                     if result:
                         guard.on_trade_closed(reason=f"{action} @ {mark_price}")
@@ -509,17 +583,15 @@ def run_trading_bot():
                             f"📌 *Position Closed ({action})!*\nSymbol: `{symbol}`\nPnL: `${unrealised_pnl:.2f}` (`{roi_display:+.2f}%`)",
                             TRADE_CHAT_ID,
                         )
-                        active_tsl = None
                     time.sleep(5)
                     continue
 
                 time.sleep(5)
                 continue
             else:
-                if active_tsl is not None:
-                    print("ℹ️ Position closed. Resetting TSL manager.", flush=True)
+                if guard.state.get("in_position"):
+                    print("ℹ️ Position closed externally or manually. Resetting guard state.", flush=True)
                     guard.on_trade_closed(reason="EXTERNAL_OR_MANUAL_CLOSE")
-                    active_tsl = None
 
             if guard.is_in_cooldown():
                 print(f"[{datetime.now()}] Cooldown active. Skipping signal check...", flush=True)
@@ -534,7 +606,8 @@ def run_trading_bot():
         except Exception as e:
             print(f"Error in main loop: {e}", flush=True)
             time.sleep(10)
-            
+
+
 if __name__ == "__main__":
     threading.Thread(target=start_dummy_server, daemon=True).start()
     threading.Thread(target=self_ping_loop, daemon=True).start()
