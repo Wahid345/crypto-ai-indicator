@@ -352,7 +352,7 @@ def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing
 
 
 def process_symbol(symbol='SOL/USDT'):
-    print(f"Checking 2-Timeframe (15m, 1h) Confluence for {symbol} (Min Confidence: 65%)...", flush=True)
+    print(f"Checking 2-Timeframe (15m, 1h) Confluence for {symbol} (Min Confidence: 70%)...", flush=True)
 
     try:
         has_position, _ = check_existing_position(symbol)
@@ -386,7 +386,7 @@ def process_symbol(symbol='SOL/USDT'):
 
         if close_1h >= ema20_1h:
             htf_1h_trend = "BULLISH"
-        elif close_1h <= ema20_1h:
+        elif close_1h < ema20_1h:
             htf_1h_trend = "BEARISH"
         else:
             htf_1h_trend = "NEUTRAL"
@@ -407,7 +407,7 @@ def process_symbol(symbol='SOL/USDT'):
             current_candle_ts=current_candle_ts,
             is_candle_closed=is_candle_closed,
             ai_confidence=float(confidence),
-            min_conf=65.0,
+            min_conf=70.0,
         )
 
         if allowed:
@@ -465,7 +465,6 @@ def process_symbol(symbol='SOL/USDT'):
 
     except Exception as e:
         print(f"❌ Error in process_symbol: {e}", flush=True)
-
 
 # ==================== MAIN TRADING LOOP ====================
 def run_trading_bot():
