@@ -21,8 +21,11 @@ API_KEY = os.environ.get('GATE_API_KEY', 'a9c34f7d3ce1bdfb7d80ae11e8d69f73')
 SECRET_KEY = os.environ.get('GATE_SECRET_KEY', '4782ce9313e6961419fd3f2bc8988d5d67d6000ec3b1aff817068fa410b8a5c7')
 
 BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '9052673855:AAGoX5xAiwah6EJaJHxbFgDNtoKMlOLsyhQ')
-SIGNAL_CHAT_ID = '5461610444'   # Signal Group
-TRADE_CHAT_ID = '-5394519129'   # Profit Update Group
+SIGNAL_CHAT_ID = os.environ.get('SIGNAL_CHAT_ID', '5461610444')   # Signal Chat / Group ID
+TRADE_CHAT_ID = os.environ.get('TRADE_CHAT_ID', '-5394519129')    # Profit / Trade Update Group ID
+
+# True করলে <70% কনফিডেন্স বা ব্লকড/স্কিপড প্রেডিকশনও SIGNAL_CHAT_ID-তে যাবে
+SEND_ALL_PREDICTIONS_TO_TELEGRAM = True
 
 GATE_HOST = "https://api.gateio.ws"
 GATE_PREFIX = "/api/v4"
@@ -54,6 +57,8 @@ guard = TradeGuardAndExitManager(
 MAX_MARGIN_RATIO = 0.70
 MAX_CONTRACTS = 10
 LEVERAGE = 15
+MIN_CONFIDENCE = 70.0
+LAST_PREDICTED_CANDLE_TS = None
 
 
 def get_contracts_from_margin_ratio(
@@ -117,13 +122,58 @@ def start_dummy_server():
 
 def send_telegram_alert(message, chat_id):
     if not BOT_TOKEN or not chat_id:
-        return
+        print("⚠️ Telegram skipped: BOT_TOKEN or chat_id missing.", flush=True)
+        return False
+
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
+    payload = {"chat_id": str(chat_id), "text": message, "parse_mode": "Markdown"}
     try:
-        requests.post(url, json=payload, timeout=10)
+        resp = requests.post(url, json=payload, timeout=10)
+        if resp.status_code == 200:
+            print(f"📲 Telegram alert sent to {chat_id}", flush=True)
+            return True
+        else:
+            print(f"⚠️ Telegram API error [{resp.status_code}]: {resp.text}", flush=True)
+            return False
     except Exception as e:
-        print(f"Telegram Error: {e}", flush=True)
+        print(f"❌ Telegram Error: {e}", flush=True)
+        return False
+
+
+def emit_separate_prediction(
+    symbol: str,
+    candle_ts: int,
+    side: str,
+    confidence: float,
+    htf_trend: str,
+    h1_confirmed: bool,
+    trade_status: str,
+):
+    global LAST_PREDICTED_CANDLE_TS
+    if LAST_PREDICTED_CANDLE_TS == candle_ts:
+        return
+    LAST_PREDICTED_CANDLE_TS = candle_ts
+
+    tier = "HIGH_CONF_SIGNAL" if (confidence >= MIN_CONFIDENCE and h1_confirmed) else "RADAR_PREDICTION"
+    candle_dt = datetime.fromtimestamp(candle_ts).strftime("%Y-%m-%d %H:%M:%S")
+
+    print(
+        f"🔮 [{tier}] {symbol} | Candle: {candle_dt} | "
+        f"Pred: {side.upper()} ({confidence:.2f}%) | 1h: {htf_trend} (Conf: {h1_confirmed}) | "
+        f"Trade Status: {trade_status}",
+        flush=True,
+    )
+
+    if tier == "HIGH_CONF_SIGNAL" or SEND_ALL_PREDICTIONS_TO_TELEGRAM:
+        send_telegram_alert(
+            f"🔮 *{tier}*\n"
+            f"Symbol: `{symbol}`\n"
+            f"Candle: `{candle_dt}`\n"
+            f"Prediction: *{side.upper()}* (`{confidence:.2f}%`)\n"
+            f"1h Trend: `{htf_trend}` (`Confirmed: {h1_confirmed}`)\n"
+            f"Trade Status: `{trade_status}`",
+            SIGNAL_CHAT_ID,
+        )
 
 
 def fetch_crypto_data(symbol='SOL/USDT', timeframe='15m', limit=500):
@@ -259,7 +309,8 @@ def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing
             lev_url = f"{GATE_HOST}{GATE_PREFIX}{lev_path}?{lev_query}"
 
             lev_timestamp = str(int(time.time()))
-            lev_s = f"POST\n{GATE_PREFIX}{lev_path}\n{lev_query}\n\n{lev_timestamp}"
+            lev_hashed_payload = hashlib.sha512("".encode('utf-8')).hexdigest()
+            lev_s = f"POST\n{GATE_PREFIX}{lev_path}\n{lev_query}\n{lev_hashed_payload}\n{lev_timestamp}"
             lev_signature = hmac.new(
                 SECRET_KEY.encode('utf-8'),
                 lev_s.encode('utf-8'),
@@ -329,7 +380,7 @@ def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing
 
             if not is_closing:
                 send_telegram_alert(
-                    f"🟢 *Mainnet Live Order Executed ({target_leverage}x)*\nSymbol: `{symbol}`\nID: `{order_id}`",
+                    f"🟢 *Mainnet Live Order Executed ({target_leverage}x)*\nSymbol: `{symbol}`\nSide: *{side.upper()}*\nID: `{order_id}`",
                     SIGNAL_CHAT_ID
                 )
 
@@ -352,7 +403,7 @@ def send_gate_mainnet_order(symbol, side, contracts, mark_price=None, is_closing
 
 
 def process_symbol(symbol='SOL/USDT'):
-    print(f"Checking 2-Timeframe (15m, 1h) Confluence for {symbol} (Min Confidence: 70%)...", flush=True)
+    print(f"Checking 2-Timeframe (15m, 1h) Confluence for {symbol} (Min Confidence: {MIN_CONFIDENCE:.0f}%)...", flush=True)
 
     try:
         has_position, _ = check_existing_position(symbol)
@@ -407,7 +458,7 @@ def process_symbol(symbol='SOL/USDT'):
             current_candle_ts=current_candle_ts,
             is_candle_closed=is_candle_closed,
             ai_confidence=float(confidence),
-            min_conf=70.0,
+            min_conf=MIN_CONFIDENCE,
         )
 
         if allowed:
@@ -440,12 +491,32 @@ def process_symbol(symbol='SOL/USDT'):
             )
 
             if contracts <= 0:
+                status_msg = f"SKIPPED_0_CONTRACTS (Bal: {available_usdt:.2f})"
+                emit_separate_prediction(
+                    symbol=symbol,
+                    candle_ts=current_candle_ts,
+                    side=signal_side,
+                    confidence=float(confidence),
+                    htf_trend=htf_1h_trend,
+                    h1_confirmed=h1_confirmed,
+                    trade_status=status_msg,
+                )
                 print(
                     f"⚠️ Calculated 0 contracts (Available USDT: {available_usdt:.2f}, "
                     f"Mark Price: {mark_price:.4f}, Contract Size: {contract_size}). Skipping order.",
                     flush=True,
                 )
                 return
+
+            emit_separate_prediction(
+                symbol=symbol,
+                candle_ts=current_candle_ts,
+                side=signal_side,
+                confidence=float(confidence),
+                htf_trend=htf_1h_trend,
+                h1_confirmed=h1_confirmed,
+                trade_status=f"EXECUTING_{contracts}_CONTRACTS",
+            )
 
             print(
                 f"✅ Executing Signal: {signal_side.upper()} | Contracts: {contracts} | "
@@ -461,10 +532,20 @@ def process_symbol(symbol='SOL/USDT'):
                 candle_ts=current_candle_ts,
             )
         else:
+            emit_separate_prediction(
+                symbol=symbol,
+                candle_ts=current_candle_ts,
+                side=signal_side,
+                confidence=float(confidence),
+                htf_trend=htf_1h_trend,
+                h1_confirmed=h1_confirmed,
+                trade_status="BLOCKED_BY_TRADEGUARD",
+            )
             print("⚠️ Entry blocked by TradeGuard (Cooldown / Candle Lock / 1h Trend / Confidence).", flush=True)
 
     except Exception as e:
         print(f"❌ Error in process_symbol: {e}", flush=True)
+
 
 # ==================== MAIN TRADING LOOP ====================
 def run_trading_bot():
@@ -564,7 +645,7 @@ def run_trading_bot():
                             flush=True,
                         )
 
-                    time.sleep(5)
+                    time.sleep(2)
                     continue
 
                 if action != "HOLD":
@@ -582,10 +663,10 @@ def run_trading_bot():
                             f"📌 *Position Closed ({action})!*\nSymbol: `{symbol}`\nPnL: `${unrealised_pnl:.2f}` (`{roi_display:+.2f}%`)",
                             TRADE_CHAT_ID,
                         )
-                    time.sleep(5)
+                    time.sleep(2)
                     continue
 
-                time.sleep(5)
+                time.sleep(2)
                 continue
             else:
                 if guard.state.get("in_position"):
