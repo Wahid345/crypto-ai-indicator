@@ -3,11 +3,14 @@ import json
 import time
 import ccxt
 import requests
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # ---------------------------------------------------------
 # 1. CONFIGURATION (50% Entry + 25%/25% DCA + TP/Trailing)
 # ---------------------------------------------------------
-DRY_RUN = False                       # Set True first to verify logs/signals safely
+DRY_RUN = True                        # Set False ONLY after verifying logs & balance
 SYMBOL = "SOL/USDT"
 TIMEFRAME_ENTRY = "15m"
 TIMEFRAME_TREND = "1h"
@@ -18,8 +21,8 @@ DCA_ALLOCATION_PCTS = [0.25, 0.25]    # 25% + 25% = 50% DCA reserve
 DCA_DROP_TRIGGERS_PCT = [5.0, 10.0]   # Drop % below current avg_entry_price
 MAX_CYCLE_CAPITAL_USDT = 1000.0       # Safety cap per trade cycle as balance grows
 
-MIN_ORDER_USDT = 10.0                 # Fallback minimum order value in USDT
-TAKER_FEE_PCT = 0.10                  # Estimated per-side fee (0.10% BUY + 0.10% SELL)
+MIN_ORDER_USDT = 5.0                  # Fallback minimum order value in USDT (verify Gate.io minCost)
+TAKER_FEE_PCT = 0.20                  # Maker 0.2% / Taker 0.2% (market orders use taker rate)
 
 FIXED_TP_PCT = 2.5                    # Fixed profit target above avg_entry_price (%)
 USE_TRAILING_TP = True
@@ -30,12 +33,12 @@ POLL_INTERVAL_SEC = 30
 STATE_FILE = "spot_bot_state.json"
 PROFIT_LOG_FILE = "spot_profit_history.json"
 
-GATEIO_API_KEY = os.getenv("GATEIO_API_KEY", "")
-GATEIO_API_SECRET = os.getenv("GATEIO_API_SECRET", "")
+GATEIO_API_KEY = (os.getenv("GATEIO_API_KEY") or os.getenv("GATE_API_KEY") or "").strip()
+GATEIO_API_SECRET = (os.getenv("GATEIO_API_SECRET") or os.getenv("GATE_SECRET_KEY") or "").strip()
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-TELEGRAM_PROFIT_CHAT_ID = os.getenv("TELEGRAM_PROFIT_CHAT_ID", "")
+TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or os.getenv("SIGNAL_CHAT_ID") or "").strip()
+TELEGRAM_PROFIT_CHAT_ID = (os.getenv("TELEGRAM_PROFIT_CHAT_ID") or os.getenv("TRADE_CHAT_ID") or "").strip()
 
 
 # ---------------------------------------------------------
@@ -45,6 +48,7 @@ exchange = ccxt.gate({
     "apiKey": GATEIO_API_KEY,
     "secret": GATEIO_API_SECRET,
     "enableRateLimit": True,
+    "timeout": 15000,
     "options": {
         "defaultType": "spot",
         "createMarketBuyOrderRequiresPrice": False,
@@ -57,23 +61,33 @@ def ensure_markets_loaded() -> None:
         exchange.load_markets()
 
 
+def get_min_cost_usdt() -> float:
+    ensure_markets_loaded()
+    market = exchange.market(SYMBOL)
+    exchange_min = float(((market.get("limits") or {}).get("cost") or {}).get("min") or 0.0)
+    return max(MIN_ORDER_USDT, exchange_min)
+
+
 # ---------------------------------------------------------
 # 3. STATE & PROFIT LOG PERSISTENCE
 # ---------------------------------------------------------
 def load_state() -> dict:
+    default_state = {
+        "in_position": False,
+        "qty": 0.0,
+        "avg_entry_price": 0.0,
+        "peak_price": 0.0,
+        "trailing_active": False,
+        "dca_count": 0,
+        "dca_amounts": [],
+        "last_candle_ts": 0,
+    }
     if not os.path.exists(STATE_FILE):
-        return {
-            "in_position": False,
-            "qty": 0.0,
-            "avg_entry_price": 0.0,
-            "peak_price": 0.0,
-            "trailing_active": False,
-            "dca_count": 0,
-            "dca_amounts": [],
-            "last_candle_ts": 0,
-        }
+        return default_state
     with open(STATE_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+        loaded = json.load(f)
+    default_state.update(loaded)
+    return default_state
 
 
 def save_state(state: dict) -> None:
@@ -129,10 +143,6 @@ def _calc_rsi(closes: list[float], period: int = 14) -> float:
 
 
 def compute_signal(ohlcv_15m: list, ohlcv_1h: list) -> tuple[str, float, str]:
-    """
-    Uses closed candles ([-2]) for signal stability and confidence scoring.
-    Returns: (side, confidence, htf_trend)
-    """
     if len(ohlcv_1h) < 25 or len(ohlcv_15m) < 26:
         return "hold", 0.0, "NEUTRAL"
 
@@ -197,9 +207,15 @@ def fetch_market_and_signal() -> dict:
     candle_ts = int(closed_candle_15m[0])
     current_price = float(live_candle_15m[4])
 
-    balance = exchange.fetch_balance()
-    free_usdt = float((balance.get("USDT") or {}).get("free", 0.0))
-    free_base_qty = float((balance.get("SOL") or {}).get("free", 0.0))
+    free_usdt = 0.0
+    free_base_qty = 0.0
+    if not DRY_RUN:
+        balance = exchange.fetch_balance()
+        free_usdt = float((balance.get("USDT") or {}).get("free", 0.0))
+        free_base_qty = float((balance.get("SOL") or {}).get("free", 0.0))
+    else:
+        # Simulated balance for DRY_RUN inspection if no live keys are set
+        free_usdt = 4.81
 
     side, confidence, htf_trend = compute_signal(ohlcv_15m, ohlcv_1h)
 
@@ -217,12 +233,12 @@ def fetch_market_and_signal() -> dict:
 def place_spot_order(side: str, price: float, usdt_amount: float = 0.0, base_qty: float = 0.0) -> dict:
     if DRY_RUN:
         if side == "buy":
-            return {"filled_qty": usdt_amount / price, "avg_price": price}
+            net_qty = (usdt_amount / price) * (1.0 - TAKER_FEE_PCT / 100.0)
+            return {"filled_qty": net_qty, "avg_price": price}
         return {"filled_qty": base_qty, "avg_price": price}
 
-    ensure_markets_loaded()
+    min_cost = get_min_cost_usdt()
     market = exchange.market(SYMBOL)
-    min_cost = float(((market.get("limits") or {}).get("cost") or {}).get("min") or MIN_ORDER_USDT)
     min_amount = float(((market.get("limits") or {}).get("amount") or {}).get("min") or 0.0)
 
     if side == "buy":
@@ -252,8 +268,12 @@ def place_spot_order(side: str, price: float, usdt_amount: float = 0.0, base_qty
     avg_price = float(order.get("average") or order.get("price") or price)
 
     fee = order.get("fee") or {}
-    if side == "buy" and fee.get("currency") == SYMBOL.split("/")[0]:
-        filled = max(0.0, filled - float(fee.get("cost", 0.0)))
+    if side == "buy":
+        if fee.get("currency") == SYMBOL.split("/")[0]:
+            filled = max(0.0, filled - float(fee.get("cost", 0.0)))
+        else:
+            # Fallback deduction if fee currency wasn't base asset
+            filled = filled * (1.0 - TAKER_FEE_PCT / 100.0)
 
     return {"filled_qty": filled, "avg_price": avg_price}
 
@@ -299,8 +319,9 @@ def can_enter_spot(state: dict, side: str, confidence: float, htf_trend: str, fr
         return False
     if htf_trend != "BULLISH":
         return False
+    min_cost = get_min_cost_usdt()
     initial_usdt, _ = build_cycle_plan(free_usdt)
-    if free_usdt < initial_usdt or initial_usdt < MIN_ORDER_USDT:
+    if free_usdt < initial_usdt or initial_usdt < min_cost:
         return False
     return True
 
@@ -314,11 +335,12 @@ def can_dca_spot(state: dict, current_price: float, free_usdt: float) -> tuple[b
     if step_idx >= len(dca_amounts) or step_idx >= len(DCA_DROP_TRIGGERS_PCT):
         return False, 0.0
 
+    min_cost = get_min_cost_usdt()
     needed_usdt = float(dca_amounts[step_idx])
     required_drop_pct = float(DCA_DROP_TRIGGERS_PCT[step_idx])
     drop_pct = ((state["avg_entry_price"] - current_price) / state["avg_entry_price"]) * 100.0
 
-    if drop_pct >= required_drop_pct and free_usdt >= needed_usdt and needed_usdt >= MIN_ORDER_USDT:
+    if drop_pct >= required_drop_pct and free_usdt >= needed_usdt and needed_usdt >= min_cost:
         return True, needed_usdt
     return False, 0.0
 
@@ -387,7 +409,7 @@ def run_initial_buy(state: dict, data: dict) -> None:
     state["last_candle_ts"] = int(data["candle_ts"])
     save_state(state)
 
-    msg = f"[SPOT LIVE BUY] {SYMBOL} @ {fill_price:.4f} | Qty: {qty:.4f} | Spent: {spend_usdt:.2f} USDT"
+    msg = f"[SPOT BUY] {SYMBOL} @ {fill_price:.4f} | Qty: {qty:.4f} | Spent: {spend_usdt:.2f} USDT (DRY_RUN={DRY_RUN})"
     print(msg, flush=True)
     send_telegram(msg)
 
@@ -415,8 +437,8 @@ def run_dca_buy(state: dict, data: dict, spend_usdt: float) -> None:
     save_state(state)
 
     msg = (
-        f"[SPOT LIVE DCA #{state['dca_count']}] {SYMBOL} @ {fill_price:.4f} | "
-        f"+{added_qty:.4f} SOL ({spend_usdt:.2f} USDT) | New Avg: {state['avg_entry_price']:.4f}"
+        f"[SPOT DCA #{state['dca_count']}] {SYMBOL} @ {fill_price:.4f} | "
+        f"+{added_qty:.4f} SOL ({spend_usdt:.2f} USDT) | New Avg: {state['avg_entry_price']:.4f} (DRY_RUN={DRY_RUN})"
     )
     print(msg, flush=True)
     send_telegram(msg)
@@ -425,7 +447,7 @@ def run_dca_buy(state: dict, data: dict, spend_usdt: float) -> None:
 def run_sell(state: dict, data: dict, reason: str) -> None:
     price = float(data["price"])
     available_base = float(data.get("free_base_qty", state["qty"]))
-    sell_qty = min(state["qty"], available_base) if available_base > 0 else state["qty"]
+    sell_qty = min(state["qty"], available_base) if (not DRY_RUN and available_base > 0) else state["qty"]
 
     if sell_qty <= 0:
         print("[WARN] No base asset available to sell; resetting state.", flush=True)
@@ -446,7 +468,9 @@ def run_sell(state: dict, data: dict, reason: str) -> None:
 
     gross_pct = ((fill_price - avg_entry) / avg_entry) * 100.0 if avg_entry > 0 else 0.0
     net_pct = estimate_net_pct(avg_entry, fill_price)
-    est_profit_usdt = (fill_price - avg_entry) * sell_qty
+    gross_value = fill_price * sell_qty
+    cost_value = avg_entry * sell_qty
+    est_net_profit_usdt = (gross_value * (1.0 - TAKER_FEE_PCT / 100.0)) - cost_value
 
     record_profit_trade({
         "symbol": SYMBOL,
@@ -455,7 +479,7 @@ def run_sell(state: dict, data: dict, reason: str) -> None:
         "qty_sold": sell_qty,
         "gross_pct": round(gross_pct, 4),
         "est_net_pct": round(net_pct, 4),
-        "est_profit_usdt": round(est_profit_usdt, 4),
+        "est_net_profit_usdt": round(est_net_profit_usdt, 4),
         "reason": reason,
     })
 
@@ -474,14 +498,14 @@ def run_sell(state: dict, data: dict, reason: str) -> None:
         f"Reason: {reason}\n"
         f"Avg Entry: {avg_entry:.4f} -> Exit: {fill_price:.4f}\n"
         f"Qty Sold: {sell_qty:.4f} SOL\n"
-        f"Gross: {gross_pct:+.2f}% | Est. Net: {net_pct:+.2f}% (~{est_profit_usdt:+.2f} USDT)"
+        f"Gross: {gross_pct:+.2f}% | Est. Net: {net_pct:+.2f}% (~{est_net_profit_usdt:+.2f} USDT)"
     )
     print(profit_msg, flush=True)
     send_profit_telegram(profit_msg)
 
 
 def main_loop() -> None:
-    print(f"Starting Gate.io {SYMBOL} Live Spot Bot (DRY_RUN={DRY_RUN})...", flush=True)
+    print(f"Starting Gate.io {SYMBOL} Spot Bot (DRY_RUN={DRY_RUN}, Fee={TAKER_FEE_PCT}%)...", flush=True)
     while True:
         try:
             data = fetch_market_and_signal()
@@ -490,6 +514,16 @@ def main_loop() -> None:
             candle_ts = int(data["candle_ts"])
             price = float(data["price"])
             free_usdt = float(data["free_usdt"])
+            side = str(data["side"]).upper()
+            conf = float(data["confidence"])
+            htf = str(data["htf_trend"])
+
+            print(
+                f"[{time.strftime('%H:%M:%S')}] {SYMBOL} Price: {price:.4f} | "
+                f"1h Trend: {htf} | 15m Signal: {side} ({conf:.1f}%) | "
+                f"InPos: {state['in_position']} | USDT: {free_usdt:.2f}",
+                flush=True,
+            )
 
             if state["in_position"]:
                 should_sell, reason = should_exit_spot(state, price)
@@ -510,8 +544,8 @@ def main_loop() -> None:
                     if can_enter_spot(
                         state=state,
                         side=str(data["side"]),
-                        confidence=float(data["confidence"]),
-                        htf_trend=str(data["htf_trend"]),
+                        confidence=conf,
+                        htf_trend=htf,
                         free_usdt=free_usdt,
                     ):
                         run_initial_buy(state, data)
@@ -523,7 +557,6 @@ def main_loop() -> None:
             print(f"[ERROR] Loop exception: {e}", flush=True)
 
         time.sleep(POLL_INTERVAL_SEC)
-
 
 if __name__ == "__main__":
     main_loop()
