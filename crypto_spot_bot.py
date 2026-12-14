@@ -11,6 +11,8 @@ load_dotenv()
 # 1. CONFIGURATION (50% Entry + 25%/25% DCA + TP/Trailing)
 # ---------------------------------------------------------
 DRY_RUN = True                        # Set False ONLY after verifying logs & balance
+SIMULATED_DRY_RUN_USDT = 100.0        # Simulated USDT balance when DRY_RUN=True (e.g. 100.0 or 300.0)
+
 SYMBOL = "SOL/USDT"
 TIMEFRAME_ENTRY = "15m"
 TIMEFRAME_TREND = "1h"
@@ -214,8 +216,7 @@ def fetch_market_and_signal() -> dict:
         free_usdt = float((balance.get("USDT") or {}).get("free", 0.0))
         free_base_qty = float((balance.get("SOL") or {}).get("free", 0.0))
     else:
-        # Simulated balance for DRY_RUN inspection if no live keys are set
-        free_usdt = 4.81
+        free_usdt = float(SIMULATED_DRY_RUN_USDT)
 
     side, confidence, htf_trend = compute_signal(ohlcv_15m, ohlcv_1h)
 
@@ -272,7 +273,6 @@ def place_spot_order(side: str, price: float, usdt_amount: float = 0.0, base_qty
         if fee.get("currency") == SYMBOL.split("/")[0]:
             filled = max(0.0, filled - float(fee.get("cost", 0.0)))
         else:
-            # Fallback deduction if fee currency wasn't base asset
             filled = filled * (1.0 - TAKER_FEE_PCT / 100.0)
 
     return {"filled_qty": filled, "avg_price": avg_price}
@@ -470,6 +470,7 @@ def run_sell(state: dict, data: dict, reason: str) -> None:
     net_pct = estimate_net_pct(avg_entry, fill_price)
     gross_value = fill_price * sell_qty
     cost_value = avg_entry * sell_qty
+    # Note: buy fee already reduced net `qty`; sell fee applies on exit proceeds
     est_net_profit_usdt = (gross_value * (1.0 - TAKER_FEE_PCT / 100.0)) - cost_value
 
     record_profit_trade({
@@ -527,6 +528,7 @@ def main_loop() -> None:
 
             if state["in_position"]:
                 should_sell, reason = should_exit_spot(state, price)
+                save_state(state)
                 if should_sell:
                     run_sell(state, data, reason)
                 else:
@@ -537,8 +539,6 @@ def main_loop() -> None:
                         else:
                             state["last_candle_ts"] = candle_ts
                             save_state(state)
-                    else:
-                        save_state(state)
             else:
                 if candle_ts != state.get("last_candle_ts"):
                     if can_enter_spot(
@@ -557,6 +557,7 @@ def main_loop() -> None:
             print(f"[ERROR] Loop exception: {e}", flush=True)
 
         time.sleep(POLL_INTERVAL_SEC)
+
 
 if __name__ == "__main__":
     main_loop()
